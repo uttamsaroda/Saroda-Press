@@ -43,7 +43,9 @@ jobs:
           python-version: '3.11'
 
       - name: Install Dependencies
-        run: pip install --quiet google-auth google-api-python-client requests pyzipper
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ghostscript
+          pip install --quiet google-auth google-api-python-client requests pyzipper pillow
 
       - name: Send Email from Storage Queue
         env:
@@ -66,6 +68,8 @@ jobs:
 
           import base64
           import html
+          import io
+          import subprocess
           import json
           import mimetypes
           import os
@@ -253,60 +257,185 @@ jobs:
               # Direct download link with public 'Anyone with the link' access (no permission prompt)
               return f"https://drive.google.com/uc?export=download&id={file_id}"
 
-          def build_html_email(subject: str, body_text: str, signature: str, drive_links: list[tuple[str, str, int]], pixel_url: str = '', email_theme: str = 'indigo') -> str:
+          def make_file_thumbnail(file_path: Path) -> bytes | None:
+              """Generates a crisp 96x96 JPEG thumbnail for JPG/PNG/EPS/AI/PDF/Video files."""
+              try:
+                  from PIL import Image, ImageOps
+              except Exception:
+                  return None
+
+              ext = file_path.suffix.lower().lstrip(".")
+              img = None
+
+              def _to_jpeg_bytes(pil_img: "Image.Image") -> bytes:
+                  rgb = pil_img.convert("RGB")
+                  thumb = ImageOps.fit(rgb, (96, 96), method=Image.Resampling.LANCZOS)
+                  buf = io.BytesIO()
+                  thumb.save(buf, format="JPEG", quality=86, optimize=True)
+                  return buf.getvalue()
+
+              try:
+                  if ext in {"jpg", "jpeg", "png", "webp", "gif", "bmp"}:
+                      with Image.open(file_path) as im:
+                          if im.mode in ("RGBA", "LA", "P"):
+                              bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+                              rgba = im.convert("RGBA")
+                              bg.paste(rgba, mask=rgba.split()[3])
+                              img = bg.convert("RGB")
+                          else:
+                              img = im.copy()
+                      return _to_jpeg_bytes(img)
+
+                  if ext in {"eps", "ai", "pdf"}:
+                      with tempfile.TemporaryDirectory() as td:
+                          out_png = Path(td) / "thumb.png"
+                          cmd = [
+                              "gs", "-dSAFER", "-dBATCH", "-dNOPAUSE",
+                              "-sDEVICE=png16m", "-r150",
+                              "-dFirstPage=1", "-dLastPage=1",
+                              "-dGraphicsAlphaBits=4", "-dTextAlphaBits=4",
+                              f"-sOutputFile={out_png}",
+                          ]
+                          if ext == "eps":
+                              cmd.append("-dEPSCrop")
+                          cmd.append(str(file_path))
+                          res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+                          if res.returncode == 0 and out_png.exists() and out_png.stat().st_size > 0:
+                              with Image.open(out_png) as im:
+                                  return _to_jpeg_bytes(im)
+
+                      # Fallback: extract embedded XMP / JPEG preview from EPS/AI
+                      raw = file_path.read_bytes()[:2500000]
+                      m = re.search(rb"<xmpGImg:image>([\s\S]*?)</xmpGImg:image>", raw, re.I)
+                      if m:
+                          b64 = re.sub(rb"&#xA;|&#10;|\s+", b"", m.group(1))
+                          decoded = base64.b64decode(b64)
+                          with Image.open(io.BytesIO(decoded)) as im:
+                              return _to_jpeg_bytes(im)
+
+                  if ext in {"mp4", "mov", "webm", "mkv", "avi", "m4v"}:
+                      with tempfile.TemporaryDirectory() as td:
+                          out_jpg = Path(td) / "frame.jpg"
+                          res = subprocess.run(
+                              ["ffmpeg", "-y", "-ss", "00:00:01", "-i", str(file_path), "-frames:v", "1", "-q:v", "3", str(out_jpg)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25,
+                          )
+                          if res.returncode == 0 and out_jpg.exists() and out_jpg.stat().st_size > 0:
+                              with Image.open(out_jpg) as im:
+                                  return _to_jpeg_bytes(im)
+              except Exception as exc:
+                  print(f"[Thumb Warning] Could not generate thumbnail for {file_path.name}: {exc}")
+              return None
+
+          def _ext_badge_color(name: str) -> tuple[str, str]:
+              ext = Path(name).suffix.lstrip(".").upper()[:4] or "FILE"
+              colors = {
+                  "EPS": "#EA580C",
+                  "AI": "#D97706",
+                  "SVG": "#F59E0B",
+                  "PDF": "#DC2626",
+                  "JPG": "#059669",
+                  "JPEG": "#059669",
+                  "PNG": "#10B981",
+                  "WEBP": "#10B981",
+                  "MP4": "#7C3AED",
+                  "MOV": "#7C3AED",
+                  "ZIP": "#B45309",
+                  "TXT": "#0284C7",
+              }
+              return ext, colors.get(ext, "#4F46E5")
+
+          def build_html_email(subject: str, body_text: str, signature: str, drive_links: list[tuple[str, str, int, str]], pixel_url: str = '', email_theme: str = 'indigo') -> str:
               esc = html.escape
               t = (email_theme or 'indigo').strip().lower()
               if t == 'dark':
-                  outer_bg, card_bg, border_c = '#0f1115', '#181a20', '#2d313d'
-                  hdr_style = 'background:#232734;color:#ffffff;border-bottom:2px solid #5B7CFA;'
-                  body_c, sig_c, accent_c = '#e5e7eb', '#9ca3af', '#5B7CFA'
-                  d_bg, d_bd = '#222530', '#323746'
+                  outer_bg, card_bg, border_c = '#0B0D13', '#151821', '#262B38'
+                  hdr_bg = 'background:linear-gradient(135deg,#1E2436 0%,#313B6E 100%);color:#FFFFFF;'
+                  badge_bg, badge_fg = 'rgba(91,124,250,0.22)', '#93B4FF'
+                  body_c, muted_c, sig_c = '#E5E7EB', '#9CA3AF', '#9CA3AF'
+                  file_bg, file_bd = '#1C202C', '#2E3446'
+                  btn_bg, btn_fg = '#4F6EF7', '#FFFFFF'
               elif t == 'corporate':
-                  outer_bg, card_bg, border_c = '#f8fafc', '#ffffff', '#e2e8f0'
-                  hdr_style = 'background:#ffffff;color:#0f172a;border-top:4px solid #0f172a;border-bottom:1px solid #e2e8f0;'
-                  body_c, sig_c, accent_c = '#1e293b', '#475569', '#0f172a'
-                  d_bg, d_bd = '#f8fafc', '#e2e8f0'
+                  outer_bg, card_bg, border_c = '#F1F5F9', '#FFFFFF', '#E2E8F0'
+                  hdr_bg = 'background:linear-gradient(135deg,#0F172A 0%,#1E293B 100%);color:#FFFFFF;'
+                  badge_bg, badge_fg = 'rgba(255,255,255,0.16)', '#E2E8F0'
+                  body_c, muted_c, sig_c = '#1E293B', '#64748B', '#475569'
+                  file_bg, file_bd = '#F8FAFC', '#E2E8F0'
+                  btn_bg, btn_fg = '#0F172A', '#FFFFFF'
               else:
-                  outer_bg, card_bg, border_c = '#f3f4f6', '#ffffff', '#e5e7eb'
-                  hdr_style = 'background:#4A5FD0;color:#ffffff;'
-                  body_c, sig_c, accent_c = '#1f2937', '#4b5563', '#4A5FD0'
-                  d_bg, d_bd = '#f4f6ff', '#dbe2ff'
+                  outer_bg, card_bg, border_c = '#EEF2FF', '#FFFFFF', '#DCE3F5'
+                  hdr_bg = 'background:linear-gradient(135deg,#4358D1 0%,#7C3AED 100%);color:#FFFFFF;'
+                  badge_bg, badge_fg = 'rgba(255,255,255,0.20)', '#FFFFFF'
+                  body_c, muted_c, sig_c = '#1F2937', '#6B7280', '#4B5563'
+                  file_bg, file_bd = '#F7F9FF', '#DCE4FF'
+                  btn_bg, btn_fg = '#4863F2', '#FFFFFF'
 
-              body_html = esc(body_text.strip()).replace("\n", "<br>")
+              body_html = esc(body_text.strip()).replace("\n", "<br>") if body_text.strip() else ""
               sig_html = ""
               if signature.strip():
                   sig_lines = esc(signature.strip()).replace("\n", "<br>")
                   sig_html = (
-                      f'<div style="margin-top:24px;padding-top:14px;border-top:1px solid {border_c};'
-                      f'color:{sig_c};font-size:13px;line-height:1.6;">{sig_lines}</div>'
+                      f'<div style="margin-top:26px;padding-top:16px;border-top:1px dashed {border_c};'
+                      f'color:{sig_c};font-size:13px;line-height:1.65;">{sig_lines}</div>'
                   )
+
               drive_html = ""
               if drive_links:
-                  chips = []
-                  for name, link, sb in drive_links:
-                      mb = f"{sb / 1048576:.1f} MB"
-                      chips.append(
-                          '<div class="gmail_chip gmail_drive_chip" style="width:100%;max-width:420px;'
-                          'background-color:#f5f5f5;padding:7px 10px;margin:6px 0;color:#222222;'
-                          'font-family:Arial,sans-serif;font-weight:bold;font-size:13px;'
-                          'border:1px solid #dddddd;border-radius:6px;line-height:1.2;">'
-                          f'<a href="{esc(link)}" target="_blank" style="display:inline-block;max-width:100%;'
-                          'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-decoration:none;'
-                          'border:none;color:#1155cc;">'
-                          '<img style="vertical-align:middle;border:none;margin-right:6px;" '
-                          'src="https://ssl.gstatic.com/docs/doclist/images/icon_10_generic_list.png" alt="" />'
-                          f'<span dir="ltr" style="vertical-align:middle;">{esc(name)} ({mb})</span>'
-                          '</a></div>'
+                  rows = []
+                  for name, link, sb, thumb_cid in drive_links:
+                      mb = f"{sb / 1048576:.1f} MB" if sb >= 1024 * 1024 else f"{max(1, sb // 1024)} KB"
+                      ext_lbl, ext_col = _ext_badge_color(name)
+                      if thumb_cid:
+                          left_visual = (
+                              f'<img src="cid:{esc(thumb_cid)}" width="48" height="48" alt="{esc(ext_lbl)}" '
+                              f'style="display:block;width:48px;height:48px;object-fit:cover;'
+                              f'border-radius:10px;border:1px solid {file_bd};background:#FFFFFF;" />'
+                          )
+                      else:
+                          left_visual = (
+                              f'<div style="width:44px;height:44px;line-height:44px;text-align:center;'
+                              f'background:{ext_col};color:#FFFFFF;border-radius:10px;font-size:11px;'
+                              f'font-weight:800;letter-spacing:0.5px;">{esc(ext_lbl)}</div>'
+                          )
+                      rows.append(
+                          f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+                          f'style="margin:10px 0;background:{file_bg};border:1px solid {file_bd};border-radius:12px;">'
+                          f'<tr>'
+                          f'<td style="padding:10px 12px;width:50px;vertical-align:middle;">{left_visual}</td>'
+                          f'<td style="padding:10px 6px;vertical-align:middle;">'
+                          f'<div dir="ltr" style="font-size:13.5px;font-weight:700;color:{body_c};word-break:break-word;">{esc(name)}</div>'
+                          f'<div style="font-size:11.5px;color:{muted_c};margin-top:2px;">{mb} &middot; Direct Download</div>'
+                          f'</td>'
+                          f'<td style="padding:10px 12px;text-align:right;vertical-align:middle;white-space:nowrap;">'
+                          f'<a href="{esc(link)}" target="_blank" '
+                          f'style="display:inline-block;background:{btn_bg};color:{btn_fg};'
+                          f'text-decoration:none;font-size:12px;font-weight:700;'
+                          f'padding:8px 13px;border-radius:9px;">&#11015; Download</a>'
+                          f'</td>'
+                          f'</tr></table>'
                       )
-                  drive_html = '<div style="margin-top:18px;">' + "".join(chips) + '</div>'
+                  drive_html = (
+                      f'<div style="margin-top:20px;">'
+                      f'<div style="font-size:11px;font-weight:800;letter-spacing:0.9px;'
+                      f'text-transform:uppercase;color:{muted_c};margin-bottom:6px;">'
+                      f'Attached Files ({len(drive_links)})</div>'
+                      + "".join(rows)
+                      + '</div>'
+                  )
+
+              pill_txt = f"{len(drive_links)} FILE(S) READY" if drive_links else "DELIVERY"
               return (
-                  f'<!DOCTYPE html><html><body style="margin:0;padding:20px;background:{outer_bg};'
+                  f'<!DOCTYPE html><html><body style="margin:0;padding:24px 14px;background:{outer_bg};'
                   'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Arial,sans-serif;">'
-                  f'<div style="max-width:620px;margin:0 auto;background:{card_bg};border-radius:12px;'
-                  f'border:1px solid {border_c};overflow:hidden;">'
-                  f'<div style="{hdr_style}padding:16px 24px;font-size:16px;font-weight:700;">'
-                  f'{esc(subject)}</div>'
-                  f'<div style="padding:24px;color:{body_c};font-size:14.5px;line-height:1.65;">'
+                  f'<div style="max-width:620px;margin:0 auto;background:{card_bg};border-radius:16px;'
+                  f'border:1px solid {border_c};overflow:hidden;box-shadow:0 8px 28px rgba(0,0,0,0.08);">'
+                  f'<div style="{hdr_bg}padding:22px 24px;">'
+                  f'<div style="display:inline-block;background:{badge_bg};color:{badge_fg};'
+                  f'font-size:10px;font-weight:800;letter-spacing:1px;padding:4px 10px;'
+                  f'border-radius:20px;margin-bottom:10px;">{pill_txt}</div>'
+                  f'<div style="font-size:20px;font-weight:800;line-height:1.3;">{esc(subject)}</div>'
+                  f'</div>'
+                  f'<div style="padding:24px;color:{body_c};font-size:14.5px;line-height:1.7;">'
                   f'{body_html}{drive_html}{sig_html}'
                   + (f'<img src="{esc(pixel_url)}" width="1" height="1" alt="" style="display:block;border:0;opacity:0;" />' if pixel_url else '')
                   + '</div></div></body></html>'
@@ -350,14 +479,15 @@ jobs:
           ) -> tuple[str, list[str], list[tuple[str, str]]]:
               attached: list[tuple[Path, str]] = []
               attached_total_bytes = 0
-              drive_links: list[tuple[str, str, int]] = []
+              drive_links: list[tuple[str, str, int, str]] = []
+              inline_thumbs: list[tuple[str, bytes]] = []
 
               # Strict All-or-Nothing (Zero Mix, Zero Duplicate):
               # - If total batch <= 18 MB -> ALL files go ONLY as Gmail attachments at bottom
               # - If total batch > 18 MB  -> ALL files go ONLY as Google Drive attachment chips
               total_batch_bytes = sum(rec["size"] for rec in file_records)
               use_all_drive_chips = total_batch_bytes > MAX_DIRECT_ATTACHMENT_BYTES
-              for rec in file_records:
+              for idx, rec in enumerate(file_records):
                   local_file: Path = rec["path"]
                   size_b: int = rec["size"]
                   key: str = rec["name"]
@@ -366,7 +496,12 @@ jobs:
                       if key not in drive_cache:
                           print(f"[Drive] Uploading {clean_name} ({size_b / 1048576:.1f} MB) -> public direct link")
                           drive_cache[key] = upload_to_drive(drive_service, local_file)
-                      drive_links.append((clean_name, drive_cache[key], size_b))
+                      thumb_cid = ""
+                      thumb_bytes = make_file_thumbnail(local_file)
+                      if thumb_bytes:
+                          thumb_cid = f"thumb_{idx}_{uuid.uuid4().hex[:8]}@gmailauto"
+                          inline_thumbs.append((thumb_cid, thumb_bytes))
+                      drive_links.append((clean_name, drive_cache[key], size_b, thumb_cid))
                   else:
                       attached.append((local_file, clean_name))
                       attached_total_bytes += size_b
@@ -384,7 +519,7 @@ jobs:
               plain_body = body_text.strip()
               if drive_links:
                   lines = ["", "", "--- Large Files (Google Drive Links) ---"]
-                  for name, link, sb in drive_links:
+                  for name, link, sb, _ in drive_links:
                       lines.append(f"- {name} ({sb / 1048576:.1f} MB): {link}")
                   plain_body += "\n".join(lines)
               if signature.strip():
@@ -394,6 +529,16 @@ jobs:
               if use_html_email or drive_links:
                   html_doc = build_html_email(subject, body_text, signature, drive_links, pixel_url=pixel_url, email_theme=email_theme)
                   msg.add_alternative(html_doc, subtype="html")
+                  if inline_thumbs:
+                      html_part = msg.get_payload()[-1]
+                      for cid, tbytes in inline_thumbs:
+                          html_part.add_related(
+                              tbytes,
+                              maintype="image",
+                              subtype="jpeg",
+                              cid=f"<{cid}>",
+                              disposition="inline",
+                          )
 
               for path, clean_name in attached:
                   mt, _ = mimetypes.guess_type(str(path))
@@ -405,7 +550,7 @@ jobs:
               res = gmail_service.users().messages().send(userId="me", body={"raw": raw}).execute()
               msg_id = res.get("id", "unknown")
               sent_names = [r["path"].name for r in file_records]
-              return msg_id, sent_names, [(n, l) for n, l, _ in drive_links]
+              return msg_id, sent_names, [(n, l) for n, l, _, _ in drive_links]
 
           def maybe_bundle_protected_zip(file_records: list[dict], dest_dir: Path, zip_enabled: bool, zip_password: str) -> list[dict]:
               if not zip_enabled or not zip_password or not file_records:
